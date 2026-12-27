@@ -3,26 +3,36 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
-
-	"github.com/prometheus/client_golang/prometheus"
+	"time"
 )
 
-func setMetadataConfig(t *testing.T) {
+func TestMain(m *testing.M) {
+	slog.SetDefault(newJsonLogger(os.Stderr))
+	os.Exit(m.Run())
+}
+
+func setBitbucketConfig(t *testing.T) {
 	t.Helper()
 	setTargetConfigs(t, defaultTargetConfig())
 }
 
 func defaultTargetConfig() artifactoryTargetConfig {
 	return artifactoryTargetConfig{
-		Url:              "https://artifactory.example.com",
-		MetadataUrl:      "https://metadata.example.com/repos/{repo}.yaml",
-		MetadataGroupKey: "team",
+		Url:                     "https://artifactory.example.com",
+		BitbucketBaseUrl:        "https://bitbucket.example.com",
+		BitbucketGroupKey:       "team",
+		BitbucketProjectKey:     "PROJ",
+		BitbucketRepositorySlug: "repo-config",
 	}
 }
 
@@ -35,144 +45,62 @@ func setTargetConfigs(t *testing.T, targets ...artifactoryTargetConfig) {
 	t.Setenv("ARTIFACTORY_TARGETS", string(configuredTargets))
 }
 
-func TestRepositoryMetadataConfiguration(t *testing.T) {
-	setMetadataConfig(t)
+func TestBitbucketConfiguration(t *testing.T) {
+	setBitbucketConfig(t)
 
 	clients, err := newArtifactoryClients()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := clients[0].metadataUrlTemplate, "https://metadata.example.com/repos/{repo}.yaml"; got != want {
-		t.Errorf("metadata url template = %q, want %q", got, want)
+	if got, want := clients[0].bitbucketBaseUrl, "https://bitbucket.example.com"; got != want {
+		t.Errorf("Bitbucket base url = %q, want %q", got, want)
 	}
-	if got, want := clients[0].metadataGroupKey, "team"; got != want {
-		t.Errorf("metadata group key = %q, want %q", got, want)
+	if got, want := clients[0].bitbucketGroupKey, "team"; got != want {
+		t.Errorf("Bitbucket group key = %q, want %q", got, want)
 	}
 
-	t.Run("requires repository placeholder", func(t *testing.T) {
+	t.Run("requires base url", func(t *testing.T) {
 		target := defaultTargetConfig()
-		target.MetadataUrl = "https://metadata.example.com/repos/repo.yaml"
+		target.BitbucketBaseUrl = " "
 		setTargetConfigs(t, target)
 		if _, err := newArtifactoryClients(); err == nil {
-			t.Fatal("newArtifactoryClients() succeeded without {repo} in metadata url")
+			t.Fatal("newArtifactoryClients() succeeded without Bitbucket base url")
 		}
 	})
 	t.Run("requires grouping key", func(t *testing.T) {
 		target := defaultTargetConfig()
-		target.MetadataGroupKey = " "
+		target.BitbucketGroupKey = " "
 		setTargetConfigs(t, target)
 		if _, err := newArtifactoryClients(); err == nil {
-			t.Fatal("newArtifactoryClients() succeeded without metadata grouping key")
+			t.Fatal("newArtifactoryClients() succeeded without Bitbucket grouping key")
 		}
 	})
-}
-
-func TestRepositoryMetadataCacheConfiguration(t *testing.T) {
-	setMetadataConfig(t)
-
-	t.Run("disabled when unset", func(t *testing.T) {
-		clients, err := newArtifactoryClients()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if clients[0].metadataCache == nil || clients[0].metadataCache.enabled {
-			t.Error("metadata cache is enabled without version endpoint configuration")
-		}
-	})
-
-	t.Run("enabled when both settings are configured", func(t *testing.T) {
+	t.Run("requires project key and repository slug", func(t *testing.T) {
 		target := defaultTargetConfig()
-		target.MetadataCacheVersionUrl = "https://metadata.example.com/version.json"
-		target.MetadataCacheVersionField = "revision"
-		setTargetConfigs(t, target)
-		clients, err := newArtifactoryClients()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if clients[0].metadataCache == nil {
-			t.Fatal("metadata cache is disabled despite version endpoint configuration")
-		}
-		if got, want := clients[0].metadataCacheVersionUrl, "https://metadata.example.com/version.json"; got != want {
-			t.Errorf("metadata cache version url = %q, want %q", got, want)
-		}
-		if got, want := clients[0].metadataCacheField, "revision"; got != want {
-			t.Errorf("metadata cache field = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("resolves repository metadata token from environment", func(t *testing.T) {
-		target := defaultTargetConfig()
-		target.MetadataTokenEnv = "METADATA_VERSION_SECRET"
-		setTargetConfigs(t, target)
-		t.Setenv("METADATA_VERSION_SECRET", "version-token")
-		clients, err := newArtifactoryClients()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got, want := clients[0].metadataToken, "version-token"; got != want {
-			t.Errorf("metadata token = %q, want configured environment value", got)
-		}
-	})
-	t.Run("ignores global repository metadata variables", func(t *testing.T) {
-		t.Setenv("ARTIFACTORY_REPOSITORY_METADATA_TOKEN", "global-token")
-		clients, err := newArtifactoryClients()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if clients[0].metadataToken != "" {
-			t.Errorf("metadata token = %q, want empty target token", clients[0].metadataToken)
-		}
-	})
-
-	t.Run("requires paired metadata basic credentials", func(t *testing.T) {
-		target := defaultTargetConfig()
-		target.MetadataUsername = "metadata-user"
+		target.BitbucketProjectKey = ""
 		setTargetConfigs(t, target)
 		if _, err := newArtifactoryClients(); err == nil {
-			t.Fatal("newArtifactoryClients() succeeded with only metadata username")
+			t.Fatal("newArtifactoryClients() succeeded without Bitbucket project key")
 		}
-	})
-	t.Run("rejects version token and tokenEnv together", func(t *testing.T) {
-		target := defaultTargetConfig()
-		target.MetadataToken = "metadata-token"
-		target.MetadataTokenEnv = "METADATA_VERSION_SECRET"
+		target = defaultTargetConfig()
+		target.BitbucketRepositorySlug = ""
 		setTargetConfigs(t, target)
-		t.Setenv("METADATA_VERSION_SECRET", "version-token-from-env")
 		if _, err := newArtifactoryClients(); err == nil {
-			t.Fatal("newArtifactoryClients() succeeded with both metadata token settings")
+			t.Fatal("newArtifactoryClients() succeeded without Bitbucket repository slug")
 		}
 	})
-
-	for _, settings := range []struct {
-		name  string
-		url   string
-		field string
-	}{
-		{name: "url without field", url: "https://metadata.example.com/version.json"},
-		{name: "field without url", field: "revision"},
-	} {
-		t.Run("rejects "+settings.name, func(t *testing.T) {
-			target := defaultTargetConfig()
-			target.MetadataCacheVersionUrl = settings.url
-			target.MetadataCacheVersionField = settings.field
-			setTargetConfigs(t, target)
-			if _, err := newArtifactoryClients(); err == nil {
-				t.Fatal("newArtifactoryClients() succeeded with incomplete cache version configuration")
-			}
-		})
-	}
 }
 
 func TestTargetPasswordEnvironmentVariables(t *testing.T) {
-	setMetadataConfig(t)
+	setBitbucketConfig(t)
 	target := defaultTargetConfig()
 	target.Username = "artifactory-user"
 	target.PasswordEnv = "ARTIFACTORY_PASSWORD_SECRET"
-	target.MetadataUsername = "metadata-user"
-	target.MetadataPasswordEnv = "METADATA_PASSWORD_SECRET"
+	target.BitbucketUsername = "bitbucket-user"
+	target.BitbucketPasswordEnv = "BITBUCKET_PASSWORD_SECRET"
 	setTargetConfigs(t, target)
 	t.Setenv("ARTIFACTORY_PASSWORD_SECRET", "artifactory-password")
-	t.Setenv("METADATA_PASSWORD_SECRET", "metadata-password")
+	t.Setenv("BITBUCKET_PASSWORD_SECRET", "bitbucket-password")
 
 	clients, err := newArtifactoryClients()
 	if err != nil {
@@ -181,8 +109,8 @@ func TestTargetPasswordEnvironmentVariables(t *testing.T) {
 	if got, want := clients[0].password, "artifactory-password"; got != want {
 		t.Errorf("Artifactory password = %q, want resolved secret value", got)
 	}
-	if got, want := clients[0].metadataPassword, "metadata-password"; got != want {
-		t.Errorf("metadata password = %q, want resolved secret value", got)
+	if got, want := clients[0].bitbucketPassword, "bitbucket-password"; got != want {
+		t.Errorf("Bitbucket password = %q, want resolved secret value", got)
 	}
 }
 
@@ -201,12 +129,12 @@ func TestTargetPasswordEnvironmentVariableValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "empty metadata password secret",
+			name: "empty Bitbucket password secret",
 			setup: func(target *artifactoryTargetConfig) {
-				target.MetadataUsername = "user"
-				target.MetadataPasswordEnv = "EMPTY_METADATA_PASSWORD"
+				target.BitbucketUsername = "user"
+				target.BitbucketPasswordEnv = "EMPTY_BITBUCKET_PASSWORD"
 			},
-			env: "EMPTY_METADATA_PASSWORD",
+			env: "EMPTY_BITBUCKET_PASSWORD",
 		},
 		{
 			name: "literal and env Artifactory passwords",
@@ -219,19 +147,19 @@ func TestTargetPasswordEnvironmentVariableValidation(t *testing.T) {
 			value: "secret",
 		},
 		{
-			name: "literal and env metadata passwords",
+			name: "literal and env Bitbucket passwords",
 			setup: func(target *artifactoryTargetConfig) {
-				target.MetadataUsername = "user"
-				target.MetadataPassword = "literal"
-				target.MetadataPasswordEnv = "METADATA_PASSWORD_SECRET"
+				target.BitbucketUsername = "user"
+				target.BitbucketPassword = "literal"
+				target.BitbucketPasswordEnv = "BITBUCKET_PASSWORD_SECRET"
 			},
-			env:   "METADATA_PASSWORD_SECRET",
+			env:   "BITBUCKET_PASSWORD_SECRET",
 			value: "secret",
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			setMetadataConfig(t)
+			setBitbucketConfig(t)
 			target := defaultTargetConfig()
 			test.setup(&target)
 			setTargetConfigs(t, target)
@@ -246,7 +174,7 @@ func TestTargetPasswordEnvironmentVariableValidation(t *testing.T) {
 }
 
 func TestPropertyGroupMetricNameConfiguration(t *testing.T) {
-	setMetadataConfig(t)
+	setBitbucketConfig(t)
 	t.Setenv("ARTIFACTORY_PROPERTY_VALUE_LABEL_NAME", "")
 
 	t.Run("defaults when unset", func(t *testing.T) {
@@ -277,10 +205,17 @@ func TestPropertyGroupMetricNameConfiguration(t *testing.T) {
 			t.Fatal("newArtifactoryClients() succeeded with invalid metric name")
 		}
 	})
+
+	t.Run("rejects built-in metric name", func(t *testing.T) {
+		t.Setenv("ARTIFACTORY_PROPERTY_GROUP_SIZE_METRIC_NAME", "artifactory_up")
+		if _, err := newArtifactoryClients(); err == nil {
+			t.Fatal("newArtifactoryClients() succeeded with a built-in metric name")
+		}
+	})
 }
 
 func TestPropertyValueLabelNameConfiguration(t *testing.T) {
-	setMetadataConfig(t)
+	setBitbucketConfig(t)
 
 	t.Run("defaults when unset", func(t *testing.T) {
 		t.Setenv("ARTIFACTORY_PROPERTY_VALUE_LABEL_NAME", "")
@@ -310,10 +245,17 @@ func TestPropertyValueLabelNameConfiguration(t *testing.T) {
 			t.Fatal("newArtifactoryClients() succeeded with invalid label name")
 		}
 	})
+
+	t.Run("rejects server label", func(t *testing.T) {
+		t.Setenv("ARTIFACTORY_PROPERTY_VALUE_LABEL_NAME", "server")
+		if _, err := newArtifactoryClients(); err == nil {
+			t.Fatal("newArtifactoryClients() succeeded with duplicate server labels")
+		}
+	})
 }
 
 func TestServerLabelConfiguration(t *testing.T) {
-	setMetadataConfig(t)
+	setBitbucketConfig(t)
 
 	t.Run("defaults to Artifactory url", func(t *testing.T) {
 		clients, err := newArtifactoryClients()
@@ -353,22 +295,24 @@ func TestServerLabelConfiguration(t *testing.T) {
 }
 
 func TestMultiTargetConfiguration(t *testing.T) {
-	setMetadataConfig(t)
+	setBitbucketConfig(t)
 	firstTarget := defaultTargetConfig()
 	firstTarget.Url = "https://one.example.com/"
 	firstTarget.Server = "one"
 	firstTarget.Token = "token-one"
-	firstTarget.MetadataUrl = "https://metadata-one.example.com/{repo}.yaml"
-	firstTarget.MetadataGroupKey = "team-one"
-	firstTarget.MetadataCacheVersionUrl = "https://metadata-one.example.com/version.json"
-	firstTarget.MetadataCacheVersionField = "revision-one"
-	firstTarget.MetadataToken = "metadata-token-one"
+	firstTarget.BitbucketBaseUrl = "https://bitbucket-one.example.com"
+	firstTarget.BitbucketGroupKey = "team-one"
+	firstTarget.BitbucketProjectKey = "PROJECTONE"
+	firstTarget.BitbucketRepositorySlug = "repoconfig-one"
+	firstTarget.BitbucketToken = "bitbucket-token-one"
 	secondTarget := defaultTargetConfig()
 	secondTarget.Url = "https://two.example.com"
 	secondTarget.Server = "two"
 	secondTarget.Token = "token-two"
-	secondTarget.MetadataUrl = "https://metadata-two.example.com/{repo}.yaml"
-	secondTarget.MetadataGroupKey = "team-two"
+	secondTarget.BitbucketBaseUrl = "https://bitbucket-two.example.com"
+	secondTarget.BitbucketGroupKey = "team-two"
+	secondTarget.BitbucketProjectKey = "PROJECTTWO"
+	secondTarget.BitbucketRepositorySlug = "repoconfig-two"
 	setTargetConfigs(t, firstTarget, secondTarget)
 
 	clients, err := newArtifactoryClients()
@@ -381,19 +325,19 @@ func TestMultiTargetConfiguration(t *testing.T) {
 	if clients[0].baseUrl != "https://one.example.com" || clients[0].server != "one" || clients[0].token != "token-one" {
 		t.Errorf("first client config = %#v", clients[0])
 	}
-	if clients[0].metadataUrlTemplate != firstTarget.MetadataUrl || clients[0].metadataGroupKey != firstTarget.MetadataGroupKey || clients[0].metadataToken != firstTarget.MetadataToken {
-		t.Errorf("first repository metadata config = %#v", clients[0])
+	if clients[0].bitbucketBaseUrl != firstTarget.BitbucketBaseUrl || clients[0].bitbucketGroupKey != firstTarget.BitbucketGroupKey || clients[0].bitbucketToken != firstTarget.BitbucketToken {
+		t.Errorf("first Bitbucket config = %#v", clients[0])
 	}
 	if clients[1].baseUrl != "https://two.example.com" || clients[1].server != "two" || clients[1].token != "token-two" {
 		t.Errorf("second client config = %#v", clients[1])
 	}
-	if clients[1].metadataUrlTemplate != secondTarget.MetadataUrl || clients[1].metadataGroupKey != secondTarget.MetadataGroupKey || clients[1].metadataCache.enabled {
-		t.Errorf("second repository metadata config = %#v", clients[1])
+	if clients[1].bitbucketBaseUrl != secondTarget.BitbucketBaseUrl || clients[1].bitbucketGroupKey != secondTarget.BitbucketGroupKey || clients[1].bitbucketCache.latestCommit != "" {
+		t.Errorf("second Bitbucket config = %#v", clients[1])
 	}
 }
 
 func TestMultiTargetTokenEnvironmentVariable(t *testing.T) {
-	setMetadataConfig(t)
+	setBitbucketConfig(t)
 	target := defaultTargetConfig()
 	target.Server = "one"
 	target.TokenEnv = "ARTIFACTORY_TOKEN_ONE"
@@ -410,7 +354,7 @@ func TestMultiTargetTokenEnvironmentVariable(t *testing.T) {
 }
 
 func TestMultiTargetTokenEnvironmentVariableMustBeSet(t *testing.T) {
-	setMetadataConfig(t)
+	setBitbucketConfig(t)
 	target := defaultTargetConfig()
 	target.TokenEnv = "MISSING_ARTIFACTORY_TOKEN"
 	setTargetConfigs(t, target)
@@ -420,7 +364,7 @@ func TestMultiTargetTokenEnvironmentVariableMustBeSet(t *testing.T) {
 	}
 }
 
-func TestCollectorAggregatesRepositorySizesByMetadataYaml(t *testing.T) {
+func TestMetricsHandlerAggregatesRepositorySizesByBitbucketCache(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-token" {
 			t.Errorf("authorization header = %q, want bearer token", r.Header.Get("Authorization"))
@@ -429,16 +373,6 @@ func TestCollectorAggregatesRepositorySizesByMetadataYaml(t *testing.T) {
 		switch r.URL.Path {
 		case "/artifactory/api/storageinfo":
 			_, _ = w.Write([]byte(`{"repositoriesSummaryList":[{"repoKey":"repo-one","repoType":"LOCAL","usedSpace":"ignored","usedSpaceInBytes":1536},{"repoKey":"repo-two","repoType":"REMOTE","usedSpaceInBytes":2097152},{"repoKey":"repo-three","repoType":"LOCAL","usedSpaceInBytes":42},{"repoKey":"repo-four","repoType":"LOCAL","usedSpaceInBytes":5120},{"repoKey":"repo-five","repoType":"REMOTE","usedSpaceInBytes":1048576},{"repoKey":"auto-trashcan","repoType":"NA","usedSpaceInBytes":128000},{"repoKey":"jfrog-support-bundle","repoType":"NA","usedSpaceInBytes":64000},{"repoKey":"TOTAL","repoType":"NA","usedSpaceInBytes":3344426}]}`))
-		case "/metadata/repo-one.yaml":
-			_, _ = io.WriteString(w, "team: blue\n")
-		case "/metadata/repo-two.yaml":
-			_, _ = io.WriteString(w, "team: blue\n")
-		case "/metadata/repo-three.yaml":
-			_, _ = io.WriteString(w, "team: green\n")
-		case "/metadata/repo-four.yaml":
-			_, _ = io.WriteString(w, "team: ''\n")
-		case "/metadata/repo-five.yaml":
-			http.NotFound(w, r)
 		default:
 			t.Errorf("unexpected request path %q", r.URL.Path)
 			http.NotFound(w, r)
@@ -449,235 +383,375 @@ func TestCollectorAggregatesRepositorySizesByMetadataYaml(t *testing.T) {
 	client := &artifactoryClient{
 		baseUrl:                 server.URL,
 		server:                  "test-server",
-		metadataUrlTemplate:     server.URL + "/metadata/{repo}.yaml",
-		metadataGroupKey:        "team",
+		bitbucketBaseUrl:        server.URL,
+		bitbucketGroupKey:       "team",
 		propertyGroupMetricName: "custom_repo_size_bytes",
 		propertyValueLabelName:  "team",
 		token:                   "test-token",
-		metadataToken:           "test-token",
+		bitbucketToken:          "test-token",
 		http:                    server.Client(),
+		bitbucketCache: &bitbucketCache{
+			latestCommit: "commit-one",
+			values: map[string][]string{
+				"repo-one":   {"blue", "green"},
+				"repo-two":   {"blue", "yellow"},
+				"repo-three": {"green"},
+				"repo-four":  nil,
+				"repo-five":  nil,
+			},
+		},
 	}
 	secondClient := *client
 	secondClient.server = "test-server-two"
-	registry := prometheus.NewRegistry()
-	if err := registry.Register(newRepositoryCollector([]*artifactoryClient{client, &secondClient})); err != nil {
-		t.Fatal(err)
+	secondClient.bitbucketCache = &bitbucketCache{
+		latestCommit: client.bitbucketCache.latestCommit,
+		values:       client.bitbucketCache.values,
+	}
+	recorder := httptest.NewRecorder()
+	handleMetrics(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil), []*artifactoryClient{client, &secondClient})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("metrics status = %d, want %d", recorder.Code, http.StatusOK)
+	}
+	if got, want := recorder.Header().Get("Content-Type"), "text/plain; version=0.0.4; charset=utf-8"; got != want {
+		t.Errorf("metrics content type = %q, want %q", got, want)
+	}
+	body := recorder.Body.String()
+	for _, line := range []string{
+		"# HELP custom_repo_size_bytes Repository storage grouped by a value from Bitbucket yaml, in bytes.",
+		"# TYPE custom_repo_size_bytes gauge",
+		"# HELP artifactory_up Whether the most recent Artifactory storage request succeeded.",
+		fmt.Sprintf(`custom_repo_size_bytes{server="test-server",team="blue"} %g`, 1.5*1024+2*1024*1024),
+		fmt.Sprintf(`custom_repo_size_bytes{server="test-server",team="green"} %g`, 1.5*1024+42.0),
+		fmt.Sprintf(`custom_repo_size_bytes{server="test-server",team="yellow"} %g`, 2.0*1024*1024),
+		fmt.Sprintf(`artifactory_repository_size_missing_property_bytes{server="test-server"} %g`, 5*1024.0+1024*1024),
+		fmt.Sprintf(`artifactory_repository_special_size_bytes{server="test-server",repoKey="TOTAL"} %g`, 3344426.0),
+		fmt.Sprintf(`artifactory_repository_special_size_bytes{server="test-server",repoKey="auto-trashcan"} %g`, 128000.0),
+		fmt.Sprintf(`artifactory_repository_special_size_bytes{server="test-server",repoKey="jfrog-support-bundle"} %g`, 64000.0),
+		`artifactory_up{server="test-server"} 1`,
+		fmt.Sprintf(`custom_repo_size_bytes{server="test-server-two",team="blue"} %g`, 1.5*1024+2*1024*1024),
+		fmt.Sprintf(`custom_repo_size_bytes{server="test-server-two",team="green"} %g`, 1.5*1024+42.0),
+		fmt.Sprintf(`custom_repo_size_bytes{server="test-server-two",team="yellow"} %g`, 2.0*1024*1024),
+		fmt.Sprintf(`artifactory_repository_size_missing_property_bytes{server="test-server-two"} %g`, 5*1024.0+1024*1024),
+		`artifactory_up{server="test-server-two"} 1`,
+		`artifactory_scrape_timestamp_seconds{server="test-server"} `,
+	} {
+		if !strings.Contains(body, line) {
+			t.Errorf("metrics output missing %q:\n%s", line, body)
+		}
+	}
+}
+
+func TestMetricSampleEscaping(t *testing.T) {
+	got := formatMetricSample("test_metric", []metricLabel{{name: "label", value: "quote\" slash\\ line\n"}}, 1.5)
+	if want := "test_metric{label=\"quote\\\" slash\\\\ line\\n\"} 1.5\n"; got != want {
+		t.Errorf("formatMetricSample() = %q, want %q", got, want)
+	}
+	if got, want := escapeMetricHelp("help\\text\nnext"), "help\\\\text\\nnext"; got != want {
+		t.Errorf("escapeMetricHelp() = %q, want %q", got, want)
+	}
+}
+
+func TestFetchBitbucketValuesLogsProgress(t *testing.T) {
+	var mu sync.Mutex
+	active := 0
+	maxActive := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		active++
+		if active > maxActive {
+			maxActive = active
+		}
+		mu.Unlock()
+
+		time.Sleep(5 * time.Millisecond)
+
+		mu.Lock()
+		active--
+		mu.Unlock()
+		_, _ = io.WriteString(w, "team: \"(blue), [green]; blue\"\n")
+	}))
+	defer server.Close()
+
+	client := &artifactoryClient{
+		bitbucketBaseUrl:        server.URL,
+		bitbucketGroupKey:       "team",
+		bitbucketProjectKey:     "PROJ",
+		bitbucketRepositorySlug: "repo-config",
+		http:                    server.Client(),
+	}
+	repositories := make([]repositorySummary, 100)
+	for i := range repositories {
+		repositories[i] = repositorySummary{Key: fmt.Sprintf("repo-%d", i), Type: "LOCAL"}
 	}
 
-	families, err := registry.Gather()
+	var output bytes.Buffer
+	originalLogger := slog.Default()
+	slog.SetDefault(newJsonLogger(&output))
+	defer slog.SetDefault(originalLogger)
+
+	values, fetches, fetchErr := client.fetchBitbucketValues(repositories)
+	if fetchErr != nil {
+		t.Fatal(fetchErr)
+	}
+	if !strings.Contains(output.String(), `"msg":"bitbucket repository fetch progress","completed":100`) {
+		t.Errorf("progress log missing JSON progress line: %s", output.String())
+	}
+	if !strings.Contains(output.String(), `"msg":"bitbucket repository fetch batch completed"`) ||
+		!strings.Contains(output.String(), `"attempted":100`) ||
+		!strings.Contains(output.String(), `"succeeded":100`) ||
+		!strings.Contains(output.String(), `"failed":0`) ||
+		!strings.Contains(output.String(), `"duration"`) {
+		t.Errorf("completion log missing batch counters or duration: %s", output.String())
+	}
+	if fetches != 100 || len(values["repo-0"]) != 2 || values["repo-0"][0] != "blue" || values["repo-0"][1] != "green" || len(values["repo-99"]) != 2 || values["repo-99"][0] != "blue" || values["repo-99"][1] != "green" {
+		t.Errorf("fetch results = values %v, fetches %d", values, fetches)
+	}
+	if maxActive < 2 || maxActive > bitbucketFetchConcurrency {
+		t.Errorf("maximum concurrent requests = %d, want between 2 and %d", maxActive, bitbucketFetchConcurrency)
+	}
+}
+
+func TestBitbucketGroupValueRetriesFailures(t *testing.T) {
+	var attempts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts++
+		if attempts < bitbucketFetchAttempts {
+			http.Error(w, "temporary failure", http.StatusInternalServerError)
+			return
+		}
+		_, _ = io.WriteString(w, "team: \"(blue), [green]; blue\"\n")
+	}))
+	defer server.Close()
+
+	client := &artifactoryClient{
+		bitbucketBaseUrl:        server.URL,
+		bitbucketGroupKey:       "team",
+		bitbucketProjectKey:     "PROJ",
+		bitbucketRepositorySlug: "repo-config",
+		http:                    server.Client(),
+	}
+	value, err := client.bitbucketGroupValue("repo")
 	if err != nil {
 		t.Fatal(err)
 	}
-	groupedMetricFound := false
-	specialRepositoryMetricFound := false
-	missingPropertyMetricFound := false
-	groupedValuesByServer := make(map[string]map[string]float64)
-	specialSizesByServer := make(map[string]map[string]float64)
-	missingSizeByServer := make(map[string]float64)
-	for _, family := range families {
-		for _, metric := range family.GetMetric() {
-			serverFound := false
-			server := ""
-			for _, label := range metric.GetLabel() {
-				if label.GetName() == "server" {
-					serverFound = true
-					server = label.GetValue()
-				}
-			}
-			if !serverFound {
-				t.Errorf("metric %q is missing server label", family.GetName())
-			}
-			switch family.GetName() {
-			case "custom_repo_size_bytes":
-				groupedMetricFound = true
-				if groupedValuesByServer[server] == nil {
-					groupedValuesByServer[server] = make(map[string]float64)
-				}
-				for _, label := range metric.GetLabel() {
-					if label.GetName() == "team" {
-						groupedValuesByServer[server][label.GetValue()] = metric.GetGauge().GetValue()
-					}
-				}
-			case "artifactory_repository_special_size_bytes":
-				specialRepositoryMetricFound = true
-				if specialSizesByServer[server] == nil {
-					specialSizesByServer[server] = make(map[string]float64)
-				}
-				for _, label := range metric.GetLabel() {
-					if label.GetName() == "repoKey" {
-						specialSizesByServer[server][label.GetValue()] = metric.GetGauge().GetValue()
-					}
-				}
-			case "artifactory_repository_size_missing_property_bytes":
-				missingPropertyMetricFound = true
-				missingSizeByServer[server] = metric.GetGauge().GetValue()
-			}
-		}
+	if got, want := value, []string{"blue", "green"}; !slices.Equal(got, want) {
+		t.Errorf("group value = %q, want %q", got, want)
 	}
-	for _, server := range []string{"test-server", "test-server-two"} {
-		gotValues := groupedValuesByServer[server]
-		if got, want := gotValues["blue"], 1.5*1024+2*1024*1024; got != want {
-			t.Errorf("%s blue group size = %v, want %v", server, got, want)
-		}
-		if got, want := gotValues["green"], 42.0; got != want {
-			t.Errorf("%s green group size = %v, want %v", server, got, want)
-		}
-		if got, want := missingSizeByServer[server], 5*1024.0+1024*1024; got != want {
-			t.Errorf("%s missing-property size = %v, want %v", server, got, want)
-		}
-		for repositoryKey, want := range map[string]float64{
-			"TOTAL":                3344426,
-			"auto-trashcan":        128000,
-			"jfrog-support-bundle": 64000,
-		} {
-			if got := specialSizesByServer[server][repositoryKey]; got != want {
-				t.Errorf("%s special repository %q size = %v, want %v", server, repositoryKey, got, want)
-			}
-		}
-	}
-	if !groupedMetricFound {
-		t.Error("property group size metric was not emitted")
-	}
-	if !missingPropertyMetricFound {
-		t.Error("missing-property size metric was not emitted")
-	}
-	if !specialRepositoryMetricFound {
-		t.Error("special repository size metric was not emitted")
+	if attempts != bitbucketFetchAttempts {
+		t.Errorf("attempts = %d, want %d", attempts, bitbucketFetchAttempts)
 	}
 }
 
-func TestRepositoryGroupValuesCache(t *testing.T) {
+func TestBitbucketGroupValueSupportsYAMLList(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "# team: ignored\nteam: # inline comment\n  - \"(blue), [green]\" # inline comment\n- blue\n- \"[yellow]; green\"\n")
+	}))
+	defer server.Close()
+
+	client := &artifactoryClient{
+		bitbucketBaseUrl:        server.URL,
+		bitbucketGroupKey:       "team",
+		bitbucketProjectKey:     "PROJ",
+		bitbucketRepositorySlug: "repo-config",
+		http:                    server.Client(),
+	}
+	value, err := client.bitbucketGroupValue("repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := value, []string{"blue", "green", "yellow"}; !slices.Equal(got, want) {
+		t.Errorf("group value = %q, want %q", got, want)
+	}
+}
+
+func makeWebhookRequest(body string, credentials webhookCredentials) *http.Request {
+	request := httptest.NewRequest(http.MethodPost, "/bitbucket/webhook", strings.NewReader(body))
+	request.SetBasicAuth(credentials.username, credentials.password)
+	return request
+}
+
+func TestWebhookCredentialsFromEnv(t *testing.T) {
+	t.Setenv("BITBUCKET_WEBHOOK_USERNAME", "")
+	t.Setenv("BITBUCKET_WEBHOOK_PASSWORD", "")
+	if _, err := webhookCredentialsFromEnv(); err == nil {
+		t.Fatal("webhookCredentialsFromEnv() succeeded without credentials")
+	}
+
+	t.Setenv("BITBUCKET_WEBHOOK_USERNAME", "webhook-user")
+	t.Setenv("BITBUCKET_WEBHOOK_PASSWORD", "webhook-password")
+	credentials, err := webhookCredentialsFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if credentials.username != "webhook-user" || credentials.password != "webhook-password" {
+		t.Errorf("webhook credentials = %#v", credentials)
+	}
+}
+
+func TestBitbucketWebhookRejectsUnauthorizedRequests(t *testing.T) {
+	credentials := webhookCredentials{username: "webhook-user", password: "webhook-password"}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/bitbucket/webhook", strings.NewReader(`{}`))
+	handleBitbucketWebhook(recorder, request, nil, credentials)
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated webhook status = %d, want %d", recorder.Code, http.StatusUnauthorized)
+	}
+	if got, want := recorder.Header().Get("WWW-Authenticate"), `Basic realm="bitbucket-webhook"`; got != want {
+		t.Errorf("WWW-Authenticate = %q, want %q", got, want)
+	}
+}
+
+func TestBitbucketWebhookLogsJsonPayload(t *testing.T) {
+	var output bytes.Buffer
+	originalLogger := slog.Default()
+	slog.SetDefault(newJsonLogger(&output))
+	defer slog.SetDefault(originalLogger)
+
+	credentials := webhookCredentials{username: "webhook-user", password: "webhook-password"}
+	payload := `{"repository":{"slug":"repo-config","project":{"key":"PROJ"}},"changes":[]}`
+	recorder := httptest.NewRecorder()
+	handleBitbucketWebhook(recorder, makeWebhookRequest(payload, credentials), nil, credentials)
+
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("webhook status = %d, want %d", recorder.Code, http.StatusAccepted)
+	}
+	logged := output.String()
+	if !strings.Contains(logged, `"msg":"bitbucket webhook received"`) ||
+		!strings.Contains(logged, `"payload":{`) ||
+		!strings.Contains(logged, `"slug":"repo-config"`) {
+		t.Fatalf("webhook log does not contain JSON payload: %s", logged)
+	}
+}
+
+func TestBitbucketCacheInitializationAndWebhookRefresh(t *testing.T) {
 	requestCounts := make(map[string]int)
-	revision := "v1"
+	var requestCountsMu sync.Mutex
+	requestCountSnapshot := func() map[string]int {
+		requestCountsMu.Lock()
+		defer requestCountsMu.Unlock()
+		snapshot := make(map[string]int, len(requestCounts))
+		for path, count := range requestCounts {
+			snapshot[path] = count
+		}
+		return snapshot
+	}
+	groupValue := "blue"
+	failRepositoryTwo := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCountsMu.Lock()
 		requestCounts[r.URL.Path]++
+		requestCountsMu.Unlock()
 		switch r.URL.Path {
-		case "/version.json":
-			_, _ = io.WriteString(w, `{"revision":"`+revision+`"}`)
-		case "/missing.yaml":
-			http.NotFound(w, r)
-		case "/error.yaml":
-			if requestCounts[r.URL.Path] == 1 {
+		case "/rest/api/latest/projects/PROJ/repos/repo-config/branches":
+			if r.URL.Query().Get("start") == "0" {
+				_, _ = io.WriteString(w, `{"isLastPage":false,"nextPageStart":25,"values":[{"displayId":"feature","isDefault":false,"latestCommit":"other-commit"}]}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"isLastPage":true,"values":[{"displayId":"main","isDefault":true,"latestCommit":"initial-commit"}]}`)
+		case "/artifactory/api/storageinfo":
+			_, _ = io.WriteString(w, `{"repositoriesSummaryList":[{"repoKey":"repo-one","repoType":"LOCAL","usedSpaceInBytes":10},{"repoKey":"repo-two","repoType":"REMOTE","usedSpaceInBytes":20},{"repoKey":"TOTAL","repoType":"NA","usedSpaceInBytes":30}]}`)
+		case "/rest/api/latest/projects/PROJ/repos/repo-config/raw/repos/repo-one.yaml":
+			_, _ = io.WriteString(w, "team: "+groupValue+"\n")
+		case "/rest/api/latest/projects/PROJ/repos/repo-config/raw/repos/repo-two.yaml":
+			if failRepositoryTwo {
 				http.Error(w, "temporary failure", http.StatusInternalServerError)
 				return
 			}
-			_, _ = io.WriteString(w, "team: blue\n")
+			http.NotFound(w, r)
 		default:
-			_, _ = io.WriteString(w, "team: blue\n")
-		}
-	}))
-	defer server.Close()
-
-	client := &artifactoryClient{
-		metadataUrlTemplate:     server.URL + "/{repo}.yaml",
-		metadataGroupKey:        "team",
-		metadataCacheVersionUrl: server.URL + "/version.json",
-		metadataCacheField:      "revision",
-		http:                    server.Client(),
-		metadataCache:           &repositoryGroupValueCache{enabled: true},
-	}
-	repositories := []repositorySummary{{Key: "repo", Type: "LOCAL"}, {Key: "missing", Type: "LOCAL"}, {Key: "TOTAL", Type: "NA"}}
-	for range 2 {
-		values, err := client.repositoryGroupValues(t.Context(), repositories)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got, want := values["repo"], "blue"; got != want {
-			t.Errorf("group value = %q, want %q", got, want)
-		}
-		if _, exists := values["missing"]; exists {
-			t.Error("missing metadata unexpectedly had a group value")
-		}
-	}
-	if got, want := requestCounts["/version.json"], 2; got != want {
-		t.Errorf("version requests = %d, want %d", got, want)
-	}
-	for _, path := range []string{"/repo.yaml", "/missing.yaml"} {
-		if got, want := requestCounts[path], 1; got != want {
-			t.Errorf("%s requests for stable revision = %d, want %d", path, got, want)
-		}
-	}
-
-	revision = "v2"
-	for range 2 {
-		if _, err := client.repositoryGroupValues(t.Context(), repositories); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, path := range []string{"/repo.yaml", "/missing.yaml"} {
-		if got, want := requestCounts[path], 2; got != want {
-			t.Errorf("%s requests after revision change = %d, want %d", path, got, want)
-		}
-	}
-
-	revision = "v3"
-	refreshRepositories := append(repositories, repositorySummary{Key: "error", Type: "LOCAL"})
-	if _, err := client.repositoryGroupValues(t.Context(), refreshRepositories); err == nil {
-		t.Fatal("repositoryGroupValues() succeeded after a failed cache refresh")
-	}
-	if got, want := client.metadataCache.revision, "string:v2"; got != want {
-		t.Errorf("revision after failed refresh = %q, want %q", got, want)
-	}
-	if values, err := client.repositoryGroupValues(t.Context(), refreshRepositories); err != nil {
-		t.Fatal(err)
-	} else if got, want := values["error"], "blue"; got != want {
-		t.Errorf("retried group value = %q, want %q", got, want)
-	}
-	for path, want := range map[string]int{"/repo.yaml": 4, "/missing.yaml": 4, "/error.yaml": 2} {
-		if got := requestCounts[path]; got != want {
-			t.Errorf("%s requests after retrying refresh = %d, want %d", path, got, want)
-		}
-	}
-	client.metadataCache.mu.Lock()
-	stats := client.metadataCache.stats
-	client.metadataCache.mu.Unlock()
-	wantStats := repositoryCacheStats{
-		repositoriesSeen:      20,
-		repositoriesEligible:  14,
-		ungroupedRepositories: 5,
-		versionChecks:         6,
-		hits:                  4,
-		misses:                10,
-		refreshes:             4,
-		metadataFetches:       10,
-		errors:                1,
-	}
-	if stats != wantStats {
-		t.Errorf("cache stats = %+v, want %+v", stats, wantStats)
-	}
-}
-
-func TestRepositoryGroupValuesCacheDisabled(t *testing.T) {
-	requestCount := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/repo.yaml" {
 			t.Errorf("unexpected request path %q", r.URL.Path)
+			http.NotFound(w, r)
 		}
-		requestCount++
-		_, _ = io.WriteString(w, "team: blue\n")
 	}))
 	defer server.Close()
 
 	client := &artifactoryClient{
-		metadataUrlTemplate: server.URL + "/{repo}.yaml",
-		metadataGroupKey:    "team",
-		http:                server.Client(),
-		metadataCache:       &repositoryGroupValueCache{},
+		baseUrl:                 server.URL,
+		bitbucketBaseUrl:        server.URL,
+		bitbucketGroupKey:       "team",
+		bitbucketProjectKey:     "PROJ",
+		bitbucketRepositorySlug: "repo-config",
+		http:                    server.Client(),
+		bitbucketCache:          &bitbucketCache{},
 	}
+	clients := []*artifactoryClient{client}
+	webhookAuth := webhookCredentials{username: "webhook-user", password: "webhook-password"}
+	if err := initializeBitbucketCaches(clients); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := client.bitbucketCache.latestCommit, "initial-commit"; got != want {
+		t.Errorf("initial latest commit = %q, want %q", got, want)
+	}
+	repositories := []repositorySummary{{Key: "repo-one", Type: "LOCAL"}, {Key: "repo-two", Type: "REMOTE"}, {Key: "TOTAL", Type: "NA"}}
 	for range 2 {
-		if _, err := client.repositoryGroupValues(t.Context(), []repositorySummary{{Key: "repo", Type: "LOCAL"}}); err != nil {
-			t.Fatal(err)
+		values := client.bitbucketGroupValues(repositories)
+		if got, want := values["repo-one"], []string{"blue"}; !slices.Equal(got, want) {
+			t.Errorf("cached group value = %q, want %q", got, want)
+		}
+		if _, exists := values["repo-two"]; exists {
+			t.Error("missing bitbucket value unexpectedly had a group")
 		}
 	}
-	if got, want := requestCount, 2; got != want {
-		t.Errorf("metadata requests with cache disabled = %d, want %d", got, want)
+	startupRequestCounts := requestCountSnapshot()
+	if startupRequestCounts["/rest/api/latest/projects/PROJ/repos/repo-config/branches"] != 2 || startupRequestCounts["/rest/api/latest/projects/PROJ/repos/repo-config/raw/repos/repo-one.yaml"] != 1 || startupRequestCounts["/rest/api/latest/projects/PROJ/repos/repo-config/raw/repos/repo-two.yaml"] != 1 {
+		t.Errorf("startup requests = %#v, want one initial load per bitbucket url", startupRequestCounts)
 	}
-	if got, want := client.metadataCache.stats.metadataFetches, uint64(2); got != want {
-		t.Errorf("metadata fetch stats with cache disabled = %d, want %d", got, want)
+
+	groupValue = "green"
+	defaultBranchUpdate := `{"repository":{"slug":"repo-config","project":{"key":"PROJ"}},"changes":[{"ref":{"displayId":"main","type":"BRANCH"},"toHash":"commit-two"}]}`
+	recorder := httptest.NewRecorder()
+	handleBitbucketWebhook(recorder, makeWebhookRequest(defaultBranchUpdate, webhookAuth), clients, webhookAuth)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("default-branch webhook status = %d, want %d: %s", recorder.Code, http.StatusOK, recorder.Body.String())
+	}
+	if got, want := client.bitbucketCache.latestCommit, "commit-two"; got != want {
+		t.Errorf("updated latest commit = %q, want %q", got, want)
+	}
+	if got, want := client.bitbucketCache.values["repo-one"], []string{"green"}; !slices.Equal(got, want) {
+		t.Errorf("updated group value = %q, want %q", got, want)
+	}
+	refreshRequestCounts := requestCountSnapshot()
+	if refreshRequestCounts["/rest/api/latest/projects/PROJ/repos/repo-config/branches"] != 2 || refreshRequestCounts["/rest/api/latest/projects/PROJ/repos/repo-config/raw/repos/repo-one.yaml"] != 2 || refreshRequestCounts["/rest/api/latest/projects/PROJ/repos/repo-config/raw/repos/repo-two.yaml"] != 2 {
+		t.Errorf("requests after webhook = %#v, want one yaml refresh and no version polling", refreshRequestCounts)
+	}
+
+	duplicateWebhook := httptest.NewRecorder()
+	handleBitbucketWebhook(duplicateWebhook, makeWebhookRequest(defaultBranchUpdate, webhookAuth), clients, webhookAuth)
+	if duplicateWebhook.Code != http.StatusOK {
+		t.Fatalf("duplicate webhook status = %d, want %d", duplicateWebhook.Code, http.StatusOK)
+	}
+	duplicateRequestCounts := requestCountSnapshot()
+	if duplicateRequestCounts["/rest/api/latest/projects/PROJ/repos/repo-config/raw/repos/repo-one.yaml"] != 2 {
+		t.Errorf("duplicate webhook caused another bitbucket request: %#v", duplicateRequestCounts)
+	}
+
+	unrelated := `{"repository":{"slug":"repo-config","project":{"key":"OTHER"}},"changes":[{"ref":{"displayId":"master","type":"BRANCH"},"toHash":"commit-three"}]}`
+	ignored := httptest.NewRecorder()
+	handleBitbucketWebhook(ignored, makeWebhookRequest(unrelated, webhookAuth), clients, webhookAuth)
+	if ignored.Code != http.StatusAccepted {
+		t.Errorf("unrelated webhook status = %d, want %d", ignored.Code, http.StatusAccepted)
+	}
+	wrongBranch := `{"repository":{"slug":"repo-config","project":{"key":"PROJ"}},"changes":[{"ref":{"displayId":"feature","type":"BRANCH"},"toHash":"commit-four"},{"ref":{"displayId":"main","type":"TAG"},"toHash":"commit-five"}]}`
+	ignored = httptest.NewRecorder()
+	handleBitbucketWebhook(ignored, makeWebhookRequest(wrongBranch, webhookAuth), clients, webhookAuth)
+	ignoredRequestCounts := requestCountSnapshot()
+	if ignored.Code != http.StatusAccepted || ignoredRequestCounts["/rest/api/latest/projects/PROJ/repos/repo-config/raw/repos/repo-one.yaml"] != 2 {
+		t.Errorf("non-master webhook was not ignored: status=%d requests=%#v", ignored.Code, ignoredRequestCounts)
+	}
+
+	failRepositoryTwo = true
+	failedRefresh := `{"repository":{"slug":"repo-config","project":{"key":"PROJ"}},"changes":[{"ref":{"displayId":"main","type":"BRANCH"},"toHash":"commit-six"}]}`
+	failed := httptest.NewRecorder()
+	handleBitbucketWebhook(failed, makeWebhookRequest(failedRefresh, webhookAuth), clients, webhookAuth)
+	if failed.Code != http.StatusBadGateway {
+		t.Errorf("failed refresh status = %d, want %d", failed.Code, http.StatusBadGateway)
+	}
+	if got, want := client.bitbucketCache.latestCommit, "commit-two"; got != want {
+		t.Errorf("latest commit after failed refresh = %q, want %q", got, want)
 	}
 }
 
-func TestRepositoryMetadataAuthentication(t *testing.T) {
+func TestBitbucketCacheVersionAuthentication(t *testing.T) {
 	tests := []struct {
 		name     string
 		token    string
@@ -686,8 +760,8 @@ func TestRepositoryMetadataAuthentication(t *testing.T) {
 		wantAuth string
 	}{
 		{name: "anonymous"},
-		{name: "bearer", token: "version-token", wantAuth: "Bearer version-token"},
-		{name: "basic", username: "version-user", password: "version-password", wantAuth: "Basic dmVyc2lvbi11c2VyOnZlcnNpb24tcGFzc3dvcmQ="},
+		{name: "bearer", token: "bitbucket-token", wantAuth: "Bearer bitbucket-token"},
+		{name: "basic", username: "bitbucket-user", password: "bitbucket-password", wantAuth: "Basic Yml0YnVja2V0LXVzZXI6Yml0YnVja2V0LXBhc3N3b3Jk"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -695,31 +769,31 @@ func TestRepositoryMetadataAuthentication(t *testing.T) {
 				if got := r.Header.Get("Authorization"); got != test.wantAuth {
 					t.Errorf("authorization = %q, want %q", got, test.wantAuth)
 				}
-				if r.URL.Path == "/repo.yaml" {
+				if r.URL.Path == "/rest/api/latest/projects/PROJ/repos/repo-config/raw/repos/repo.yaml" {
 					_, _ = io.WriteString(w, "team: blue\n")
 					return
 				}
-				_, _ = io.WriteString(w, `{"revision":"v1"}`)
+				_, _ = io.WriteString(w, `{"isLastPage":true,"values":[{"displayId":"main","isDefault":true,"latestCommit":"v1"}]}`)
 			}))
 			defer server.Close()
 
 			client := &artifactoryClient{
-				metadataUrlTemplate:     server.URL + "/{repo}.yaml",
-				metadataGroupKey:        "team",
-				metadataCacheVersionUrl: server.URL + "/version.json",
-				metadataCacheField:      "revision",
-				metadataToken:           test.token,
-				metadataUsername:        test.username,
-				metadataPassword:        test.password,
+				bitbucketBaseUrl:        server.URL,
+				bitbucketGroupKey:       "team",
+				bitbucketProjectKey:     "PROJ",
+				bitbucketRepositorySlug: "repo-config",
+				bitbucketToken:          test.token,
+				bitbucketUsername:       test.username,
+				bitbucketPassword:       test.password,
 				token:                   "artifactory-token-must-not-be-used",
 				username:                "artifactory-user-must-not-be-used",
 				password:                "artifactory-password-must-not-be-used",
 				http:                    server.Client(),
 			}
-			if _, err := client.repositoryGroupValue(t.Context(), "repo"); err != nil {
+			if _, err := client.bitbucketGroupValue("repo"); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := client.metadataCacheRevision(t.Context()); err != nil {
+			if _, _, err := client.bitbucketLatestCommit(); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -728,21 +802,20 @@ func TestRepositoryMetadataAuthentication(t *testing.T) {
 
 func TestRequestLoggingHandlerLogsDurationAndStats(t *testing.T) {
 	var output bytes.Buffer
-	originalWriter := log.Writer()
-	log.SetOutput(&output)
-	defer log.SetOutput(originalWriter)
+	originalLogger := slog.Default()
+	slog.SetDefault(newJsonLogger(&output))
+	defer slog.SetDefault(originalLogger)
 
 	client := &artifactoryClient{
-		metadataCache: &repositoryGroupValueCache{
-			enabled: true,
-			stats: repositoryCacheStats{
+		bitbucketCache: &bitbucketCache{
+			stats: bitbucketCacheStats{
 				repositoriesSeen:     4,
 				repositoriesEligible: 3,
-				versionChecks:        2,
+				commitChecks:         2,
 				hits:                 1,
 				misses:               2,
 				refreshes:            1,
-				metadataFetches:      2,
+				bitbucketFetches:     2,
 			},
 		},
 	}
@@ -752,13 +825,100 @@ func TestRequestLoggingHandlerLogsDurationAndStats(t *testing.T) {
 	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/metrics", nil))
 
 	for _, expected := range []string{
-		`method="GET"`, `path="/metrics"`, "duration=", "cache_enabled_targets=1/1",
-		"repositories_seen_total=4", "repositories_eligible_total=3", "cache_version_checks_total=2",
-		"cache_hits_total=1", "cache_misses_total=2", "cache_refreshes_total=1",
-		"metadata_fetches_total=2", "cache_errors_total=0",
+		`"method":"GET"`, `"path":"/metrics"`, `"duration"`, `"bitbucket_cache_targets":"1/1"`,
+		`"repositories_seen_total":4`, `"repositories_eligible_total":3`, `"bitbucket_commit_checks_total":2`,
+		`"bitbucket_cache_hits_total":1`, `"bitbucket_cache_misses_total":2`, `"bitbucket_cache_refreshes_total":1`,
+		`"bitbucket_fetches_total":2`, `"bitbucket_cache_errors_total":0`,
+		`"incoming_requests_total"`, `"outgoing_artifactory_requests_total"`, `"outgoing_bitbucket_requests_total"`,
 	} {
 		if !strings.Contains(output.String(), expected) {
 			t.Errorf("request log %q does not contain %q", output.String(), expected)
 		}
+	}
+}
+
+func TestOutboundRequestLogging(t *testing.T) {
+	var output bytes.Buffer
+	originalLogger := slog.Default()
+	slog.SetDefault(slog.New(lifetimeCountersHandler{
+		Handler: slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug}),
+	}))
+	defer slog.SetDefault(originalLogger)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	client := &artifactoryClient{server: "metrics-target", http: server.Client()}
+	for _, test := range []struct {
+		service string
+		path    string
+	}{
+		{service: "artifactory", path: "/storageinfo"},
+		{service: "bitbucket", path: "/branches"},
+	} {
+		req, err := http.NewRequest(http.MethodGet, server.URL+test.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logsBeforeRequest := strings.Count(output.String(), "outbound_http_request")
+		resp, err := client.doRequest(req, test.service)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Count(output.String(), "outbound_http_request"); got != logsBeforeRequest {
+			t.Fatalf("outbound request logged before response body close: %s", output.String())
+		}
+		resp.Body.Close()
+		if got := strings.Count(output.String(), "outbound_http_request"); got != logsBeforeRequest+1 {
+			t.Fatalf("outbound request log count after close = %d, want %d", got, logsBeforeRequest+1)
+		}
+	}
+
+	logged := output.String()
+	if got := strings.Count(logged, "outbound_http_request"); got != 2 {
+		t.Fatalf("outbound request log count = %d, want 2: %s", got, logged)
+	}
+	for _, expected := range []string{
+		`"service":"artifactory"`, `"service":"bitbucket"`, `"target":"metrics-target"`,
+		`"method":"GET"`, `"path":"/storageinfo"`, `"path":"/branches"`,
+		`"duration"`, `"status":"503 Service Unavailable"`, `"error":""`,
+		`"incoming_requests_total"`, `"outgoing_artifactory_requests_total"`, `"outgoing_bitbucket_requests_total"`,
+	} {
+		if !strings.Contains(logged, expected) {
+			t.Errorf("outbound request logs %q do not contain %q", logged, expected)
+		}
+	}
+}
+
+func TestOutboundRequestLoggingUsesErrorLevelForFailures(t *testing.T) {
+	var output bytes.Buffer
+	originalLogger := slog.Default()
+	slog.SetDefault(newJsonLogger(&output))
+	defer slog.SetDefault(originalLogger)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "failure", http.StatusBadGateway)
+	}))
+	defer server.Close()
+
+	client := &artifactoryClient{server: "metrics-target", http: server.Client()}
+	req, err := http.NewRequest(http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.doRequest(req, "bitbucket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+
+	logged := output.String()
+	if !strings.Contains(logged, `"level":"ERROR"`) ||
+		!strings.Contains(logged, `"msg":"outbound_http_request failed"`) ||
+		!strings.Contains(logged, `"status":"502 Bad Gateway"`) {
+		t.Fatalf("failure log = %q", logged)
 	}
 }
